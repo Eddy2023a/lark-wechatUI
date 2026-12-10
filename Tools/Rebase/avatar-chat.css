@@ -1,0 +1,9 @@
+
+/* Local chat avatar appearance */
+:is(.chatWindow_avatar,.chatWindow_avatar_wrapper,.message-avatar) :is(.avatar,.ud__avatar,.larkc-avatar,.larkw-avatar),
+.chatWindow_leftContent>.avatar,
+.chatWindow_avatar:is(.avatar,.ud__avatar,.larkc-avatar),
+:is(.chatWindow_avatar,.chatWindow_avatar_wrapper,.message-avatar) :is(.avatar,.ud__avatar,.larkc-avatar,.larkw-avatar) img,
+.chatWindow_avatar img,.chatWindow_leftContent>.avatar img{
+  border-radius:8px!important;
+}

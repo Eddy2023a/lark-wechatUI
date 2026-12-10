@@ -125,6 +125,44 @@ func digest(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
+struct PatchEdit: Decodable {
+    let start: Int
+    let end: Int
+    let data: Data
+    init(from decoder: Decoder) throws {
+        var item = try decoder.unkeyedContainer()
+        start = try item.decode(Int.self)
+        end = try item.decode(Int.self)
+        data = try item.decode(Data.self)
+    }
+}
+
+struct ResourceRecipe: Decodable {
+    struct Variant: Decodable {
+        let sha256: String
+        let edits: [PatchEdit]
+    }
+    let path: String
+    let sha256: String
+    let variants: [String: Variant]
+
+    func build(_ variant: Variant, from original: Data) throws -> Data {
+        var result = Data()
+        var cursor = 0
+        for edit in variant.edits {
+            guard cursor <= edit.start, edit.start <= edit.end, edit.end <= original.count else {
+                throw SettingsError("补丁的字节范围无效。")
+            }
+            result.append(original[cursor..<edit.start])
+            result.append(edit.data)
+            cursor = edit.end
+        }
+        result.append(original[cursor...])
+        guard digest(result) == variant.sha256 else { throw SettingsError("补丁校验失败。") }
+        return result
+    }
+}
+
 struct FeishuInstallation {
     var app = URL(fileURLWithPath: "/Applications/Lark.app")
     let fm = FileManager.default
@@ -138,19 +176,116 @@ struct FeishuInstallation {
         NSRunningApplication.runningApplications(withBundleIdentifier: "com.electron.lark")
     }
 
-    func assets(_ preset: AvatarPreset) throws -> [String: Data] {
-        guard let resources = Bundle.main.resourceURL else { throw SettingsError("设置 App 缺少样式资源。") }
+    func assets(_ preset: AvatarPreset, at profile: URL? = nil) throws -> [String: Data] {
+        guard let resources = profile ?? Bundle.main.resourceURL else { throw SettingsError("设置 App 缺少样式资源。") }
         let manifest = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: resources.appendingPathComponent("assets.json")))
         return try Dictionary(uniqueKeysWithValues: manifest.map { key, path in
             (path, try Data(contentsOf: resources.appendingPathComponent("\(preset.rawValue)-\(key).asset")))
         })
     }
 
+    func profileDirectory() throws -> URL {
+        try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
+            .appendingPathComponent("FeishuAvatarSettings/Profiles")
+    }
+
+    func availableProfiles() -> [URL] {
+        let cached = (try? fm.contentsOfDirectory(at: profileDirectory(), includingPropertiesForKeys: nil)) ?? []
+        return [Bundle.main.resourceURL].compactMap { $0 }
+            + cached.filter { $0.lastPathComponent.hasPrefix("profile-") }
+    }
+
+    func matchingRecipes(_ archive: Archive) -> [String: ResourceRecipe]? {
+        guard let root = Bundle.main.resourceURL else { return nil }
+        for name in ["recipes-dec10", "recipes"] {
+            let url = root.appendingPathComponent("Recipes/" + name + ".json")
+            if let data = try? Data(contentsOf: url),
+               let recipes = try? JSONDecoder().decode([String: ResourceRecipe].self, from: data),
+               !recipes.isEmpty, recipes.values.allSatisfy({ recipe in
+                   guard let bytes = try? archive.data(at: recipe.path) else { return false }
+                   return digest(bytes) == recipe.sha256
+               }) { return recipes }
+        }
+        return nil
+    }
+
+    func materialize(_ recipes: [String: ResourceRecipe], from source: Archive, at destination: URL) throws {
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        for (name, recipe) in recipes {
+            let original = try source.data(at: recipe.path)
+            guard digest(original) == recipe.sha256 else { throw SettingsError("原始资源校验失败。") }
+            try original.write(to: destination.appendingPathComponent("original-\(name).asset"))
+            for (preset, variant) in recipe.variants {
+                try recipe.build(variant, from: original).write(to: destination.appendingPathComponent("\(preset)-\(name).asset"))
+            }
+        }
+        try JSONEncoder().encode(recipes.mapValues(\.path)).write(to: destination.appendingPathComponent("assets.json"))
+    }
+
+    func inspectAvatarState() -> String {
+        guard let source = try? Archive(archive) else { return "未找到飞书消息资源" }
+        for profile in availableProfiles() {
+            for preset in AvatarPreset.allCases {
+                guard let expected = try? assets(preset, at: profile) else { continue }
+                if expected.allSatisfy({ path, target in (try? source.data(at: path)) == target }) {
+                    return "当前样式 · " + preset.title
+                }
+            }
+        }
+        if matchingRecipes(source) != nil { return "当前样式 · 飞书原版头像（可直接应用）" }
+        return "检测到未识别的消息资源 · 应用时会尝试适配"
+    }
+
     func prepare(_ preset: AvatarPreset) throws -> Data? {
+        for profile in availableProfiles() {
+            if let result = try? compatibleProfile(preset, at: profile) { return result }
+        }
+        let profiles = try profileDirectory()
+        try fm.createDirectory(at: profiles, withIntermediateDirectories: true)
+        let name = UUID().uuidString
+        let temporary = profiles.appendingPathComponent("tmp-" + name)
+        let destination = profiles.appendingPathComponent("profile-" + name)
+        defer { try? fm.removeItem(at: temporary) }
+        let source = try Archive(archive)
+        if let recipes = matchingRecipes(source) {
+            try materialize(recipes, from: source, at: temporary)
+            let result = try patchForProfile(preset, at: temporary)
+            try fm.moveItem(at: temporary, to: destination)
+            return result
+        }
+        guard let resources = Bundle.main.resourceURL else { throw SettingsError("找不到本地补丁生成器。") }
+        let script = resources.appendingPathComponent("Rebase/rebase_profile.py")
+        let python = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first { fm.isExecutableFile(atPath: $0) }
+        let node = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"].first { fm.isExecutableFile(atPath: $0) }
+        guard fm.fileExists(atPath: script.path), let python, let node else {
+            throw SettingsError("此飞书构建需要额外适配。已验证版本可直接用，新构建尝试适配需要 Python 3 和 Node.js。")
+        }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: python)
+        task.arguments = [script.path, archive.path, temporary.path, node]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = pipe
+        try task.run()
+        _ = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        guard task.terminationStatus == 0,
+              let result = try? compatibleProfile(preset, at: temporary) else {
+            throw SettingsError("无法识别当前飞书的头像组件，安装文件保持原样。")
+        }
+        try fm.moveItem(at: temporary, to: destination)
+        return result
+    }
+
+    func compatibleProfile(_ preset: AvatarPreset, at profile: URL?) throws -> Data?? {
+        return .some(try patchForProfile(preset, at: profile))
+    }
+
+    func patchForProfile(_ preset: AvatarPreset, at profile: URL?) throws -> Data? {
         var source = try Archive(archive)
-        let stock = try assets(.original)
-        let shape = try assets(.shape)
-        let full = try assets(.full)
+        let stock = try assets(.original, at: profile)
+        let shape = try assets(.shape, at: profile)
+        let full = try assets(.full, at: profile)
         let desired = switch preset { case .full: full; case .shape: shape; case .original: stock }
         var replacements: [String: Data] = [:]
         for (path, target) in desired {
@@ -165,15 +300,19 @@ struct FeishuInstallation {
 
     func apply(_ preset: AvatarPreset) throws -> Bool {
         guard running.isEmpty else { throw SettingsError("请先完全退出飞书，再应用设置。") }
+        let target = archive
+        let previous = try Data(contentsOf: target)
         guard let patched = try prepare(preset) else { return false }
         let backupRoot = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
             .appendingPathComponent("FeishuAvatarSettings/Backups")
         try fm.createDirectory(at: backupRoot, withIntermediateDirectories: true)
-        let previous = try Data(contentsOf: archive)
         let backup = backupRoot.appendingPathComponent("\(digest(previous)).asar")
         if !fm.fileExists(atPath: backup.path) { try previous.write(to: backup, options: [.atomic]) }
         guard running.isEmpty else { throw SettingsError("飞书已重新启动，设置尚未写入。") }
-        try patched.write(to: archive, options: [.atomic])
+        guard target == archive, try Data(contentsOf: target) == previous else {
+            throw SettingsError("飞书资源在检测期间发生变化，请重新应用。")
+        }
+        try patched.write(to: target, options: [.atomic])
         return true
     }
 
@@ -207,6 +346,7 @@ final class SettingsState: ObservableObject {
     @Published var blocked: Bool?
     @Published var busy = false
     @Published var status = ""
+    @Published var avatarState = "正在检测头像状态…"
 }
 
 struct SettingsView: View {
@@ -221,7 +361,11 @@ struct SettingsView: View {
                     .font(.system(size: 32)).foregroundStyle(Color.accentColor)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("lark-wechatUI").font(.title2.bold())
-                    Text("飞书 \(installation.version) · 仅本机").foregroundStyle(.secondary)
+                    Text("设置 App \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知") · 仅本机")
+                        .foregroundStyle(.secondary)
+                    Text("飞书框架 \(installation.version)")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(state.avatarState).font(.caption).foregroundStyle(.secondary)
                 }
             }
             GroupBox {
@@ -229,11 +373,12 @@ struct SettingsView: View {
                     Picker("头像样式", selection: $preset) {
                         ForEach(AvatarPreset.allCases) { Text($0.title).tag($0) }
                     }
-                    Text("会话列表 44 × 44，聊天头像沿用原尺寸。群拼图使用本地缓存，约 24 小时更新一次。")
+                    Text("会话列表 44 × 44，聊天头像沿用原尺寸。飞书运行时，显示到期的群拼图约每 24 小时刷新一次。设置 App 无需常驻。")
                         .font(.callout).foregroundStyle(.secondary)
-                    Button("应用头像设置") {
-                        run {
-                            try installation.apply(preset) ? "头像设置已应用。打开飞书即可查看。" : "当前已是所选头像样式。"
+                    Button("应用并重启飞书") {
+                        let selected = preset
+                        runManaged {
+                            try installation.apply(selected) ? "已应用" + selected.title : "当前已是所选头像样式"
                         }
                     }.buttonStyle(.borderedProminent)
                 }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
@@ -243,9 +388,9 @@ struct SettingsView: View {
                     Toggle("屏蔽飞书自动安装更新", isOn: Binding(
                         get: { state.blocked ?? false },
                         set: { enabled in
-                            run {
+                            runManaged {
                                 try installation.setUpdateBlocked(enabled)
-                                return enabled ? "已停止本机更新程序。" : "已恢复本机更新程序。"
+                                return enabled ? "已停止本机更新程序" : "已恢复本机更新程序"
                             }
                         }
                     )).disabled(state.blocked == nil)
@@ -271,29 +416,60 @@ struct SettingsView: View {
                 if state.busy { ProgressView().controlSize(.small) }
             }
             if !state.status.isEmpty { Text(state.status).font(.callout).textSelection(.enabled) }
-            Text("飞书更新后可再次应用。遇到组件已变更的版本，App 会保留安装文件并提示适配。")
+            Text("飞书更新后，点「应用并重启飞书」。若飞书弹出退出确认，请确认。已知组件直接应用，新组件会尝试适配并备份。")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .padding(24)
         .frame(width: 460)
         .disabled(state.busy)
         .onAppear { updateState() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if !state.busy { updateState() }
+        }
     }
 
-    func updateState() { state.blocked = (try? installation.updateMode()).map { $0 & 0o111 == 0 } }
+    func updateState() {
+        state.blocked = (try? installation.updateMode()).map { $0 & 0o111 == 0 }
+        state.avatarState = installation.inspectAvatarState()
+    }
 
-    func run(_ operation: @escaping () throws -> String) {
+    func runManaged(_ operation: @escaping () throws -> String) {
+        guard !state.busy else { return }
         state.busy = true
+        state.status = "正在检查飞书。如出现退出确认，请确认后等待应用完成。"
+        let running = installation.running
+        running.forEach { _ = $0.terminate() }
         DispatchQueue.global(qos: .userInitiated).async {
+            let deadline = Date().addingTimeInterval(35)
+            while !installation.running.isEmpty && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            guard installation.running.isEmpty else {
+                DispatchQueue.main.async {
+                    state.status = "飞书仍在运行。确认退出后，可再点一次应用。"
+                    state.busy = false
+                }
+                return
+            }
             let result: String
-            do { result = try operation() } catch { result = error.localizedDescription }
+            let succeeded: Bool
+            do {
+                result = try operation() + "。"
+                succeeded = true
+            } catch {
+                result = error.localizedDescription
+                succeeded = false
+            }
             DispatchQueue.main.async {
-                state.status = result
+                let shouldOpen = succeeded || !running.isEmpty
+                let launchRequested = !shouldOpen || NSWorkspace.shared.open(installation.app)
+                state.status = launchRequested ? result : result + " 无法请求打开飞书，请用「打开飞书」重试。"
                 updateState()
                 state.busy = false
             }
         }
     }
+
 }
 
 @main
@@ -302,14 +478,31 @@ struct AvatarSettingsApp: App {
         if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--verify-fixture" {
             do {
                 let installation = FeishuInstallation(app: URL(fileURLWithPath: CommandLine.arguments[2]))
+                let fixture = try Archive(installation.archive)
+                let comparison = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: comparison) }
+                let profile: URL?
+                if let recipes = installation.matchingRecipes(fixture) {
+                    try installation.materialize(recipes, from: fixture, at: comparison)
+                    profile = comparison
+                } else {
+                    profile = nil
+                }
                 for preset in AvatarPreset.allCases {
-                    guard let patched = try installation.prepare(preset) else { continue }
-                    let temp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
-                    defer { try? FileManager.default.removeItem(at: temp) }
-                    try patched.write(to: temp)
-                    let result = try Archive(temp)
-                    for (path, expected) in try installation.assets(preset) {
-                        guard try result.data(at: path) == expected else { throw SettingsError("资源回读失败。") }
+                    let expected = try installation.assets(preset, at: profile)
+                    let patched = try installation.prepare(preset)
+                    if let patched {
+                        let temp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+                        defer { try? FileManager.default.removeItem(at: temp) }
+                        try patched.write(to: temp)
+                        let result = try Archive(temp)
+                        for (path, bytes) in expected {
+                            guard try result.data(at: path) == bytes else { throw SettingsError("资源回读失败。") }
+                        }
+                    } else {
+                        guard try expected.allSatisfy({ try fixture.data(at: $0.key) == $0.value }) else {
+                            throw SettingsError("缺少需要写入的补丁。")
+                        }
                     }
                 }
                 let mode = try installation.updateMode()

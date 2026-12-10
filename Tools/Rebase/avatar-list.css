@@ -1,0 +1,6 @@
+
+.a6cd1b7d,.a6cd1b7d .avatarWithBadge{width:44px}
+.a6cd1b7d .avatarWithBadge{height:44px}
+.a6cd1b7d :is(.ud__avatar,.avatar){width:44px!important;height:44px!important;border-radius:8px!important}
+.a6cd1b7d :is(.ud__avatar,.avatar) img{border-radius:8px!important;object-fit:cover}
+.a6cd1b7d .avatarWithBadge-urgentMask{width:48px;height:48px}
