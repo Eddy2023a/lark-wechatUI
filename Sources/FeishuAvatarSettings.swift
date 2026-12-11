@@ -7,6 +7,38 @@ struct SettingsError: LocalizedError {
     init(_ description: String) { errorDescription = description }
 }
 
+struct RuntimeRequirement {
+    let name: String
+    let minimum: [Int]
+    let candidates: [String]
+
+    func inspect() -> (path: String?, detail: String) {
+        let minimumText = minimum.map(String.init).joined(separator: ".")
+        var detected: [String] = []
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: path)
+            task.arguments = ["--version"]
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            task.standardError = pipe
+            guard (try? task.run()) != nil else { continue }
+            let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            let output = String(decoding: bytes, as: UTF8.self)
+            guard task.terminationStatus == 0,
+                  let match = output.range(of: #"\d+\.\d+\.\d+"#, options: .regularExpression) else { continue }
+            let version = String(output[match])
+            let numbers = version.split(separator: ".").compactMap { Int($0) }
+            let required = minimum + Array(repeating: 0, count: 3 - minimum.count)
+            if !numbers.lexicographicallyPrecedes(required) { return (path, "\(name) \(version)，满足要求") }
+            detected.append(version)
+        }
+        let found = detected.isEmpty ? "未找到可识别的版本" : "检测到 " + detected.joined(separator: "、")
+        return (nil, "\(name) \(minimumText) 或更高（\(found)）")
+    }
+}
+
 enum AvatarPreset: String, CaseIterable, Identifiable {
     case full, shape, original
     var id: String { rawValue }
@@ -236,6 +268,30 @@ struct FeishuInstallation {
         return "检测到未识别的消息资源 · 应用时会尝试适配"
     }
 
+    static let python = RuntimeRequirement(name: "Python", minimum: [3, 8], candidates: [
+        "/opt/homebrew/bin/python3", "/usr/local/bin/python3",
+        "/Library/Developer/CommandLineTools/usr/bin/python3", "/Applications/Xcode.app/Contents/Developer/usr/bin/python3"
+    ])
+    static let node = RuntimeRequirement(name: "Node.js", minimum: [18], candidates: [
+        "/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"
+    ])
+
+    func assistantPrompt(status: String?, preset: AvatarPreset) -> String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知"
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        return """
+        请帮我排查 lark-wechatUI 在 macOS 上的兼容性问题。
+        - macOS：\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)
+        - 设置 App：\(version)
+        - 飞书框架：\(self.version)
+        - 想应用的样式：\(preset.title)
+        - 检测结果：\(status ?? inspectAvatarState())
+        已内置的飞书构建无需安装额外工具。只有自动适配未内置的构建才需要 Python 3.8+ 和 Node.js 18+。
+        请先诊断具体原因；如果确实缺工具或版本过低，再给出适用于本机的安装步骤，优先使用当前受维护的版本。如果两个工具都已满足但仍然失败，请检查飞书构建兼容性和 GitHub 最新版本。请保留飞书安装及本机数据，并在任何安装、替换之前说明要做什么。
+        项目：https://github.com/Eddy2023a/lark-wechatUI
+        """
+    }
+
     func prepare(_ preset: AvatarPreset) throws -> Data? {
         for profile in availableProfiles() {
             if let result = try? compatibleProfile(preset, at: profile) { return result }
@@ -255,10 +311,13 @@ struct FeishuInstallation {
         }
         guard let resources = Bundle.main.resourceURL else { throw SettingsError("找不到本地补丁生成器。") }
         let script = resources.appendingPathComponent("Rebase/rebase_profile.py")
-        let python = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first { fm.isExecutableFile(atPath: $0) }
-        let node = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"].first { fm.isExecutableFile(atPath: $0) }
-        guard fm.fileExists(atPath: script.path), let python, let node else {
-            throw SettingsError("此飞书构建需要额外适配。已验证版本可直接用，新构建尝试适配需要 Python 3 和 Node.js。")
+        guard fm.fileExists(atPath: script.path) else {
+            throw SettingsError("设置 App 的适配脚本缺失。请从 GitHub Releases 重新下载安装包。")
+        }
+        let pythonCheck = Self.python.inspect()
+        let nodeCheck = Self.node.inspect()
+        guard let python = pythonCheck.path, let node = nodeCheck.path else {
+            throw SettingsError("此飞书构建需要额外适配。\n\(pythonCheck.detail)\n\(nodeCheck.detail)")
         }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: python)
@@ -267,11 +326,14 @@ struct FeishuInstallation {
         task.standardOutput = pipe
         task.standardError = pipe
         try task.run()
-        _ = pipe.fileHandleForReading.readDataToEndOfFile()
+        let output = pipe.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
         guard task.terminationStatus == 0,
               let result = try? compatibleProfile(preset, at: temporary) else {
-            throw SettingsError("无法识别当前飞书的头像组件，安装文件保持原样。")
+            let reason = String(decoding: output, as: UTF8.self).split(whereSeparator: \.isNewline)
+                .last.map(String.init) ?? ""
+            let detail = reason.contains("应唯一匹配") ? "\n" + reason : ""
+            throw SettingsError("已有 \(pythonCheck.detail)；\(nodeCheck.detail)。飞书组件识别或校验失败，请查看 GitHub 是否有新版本。\(detail)")
         }
         try fm.moveItem(at: temporary, to: destination)
         return result
@@ -346,6 +408,7 @@ final class SettingsState: ObservableObject {
     @Published var blocked: Bool?
     @Published var busy = false
     @Published var status = ""
+    @Published var diagnostic: String?
     @Published var avatarState = "正在检测头像状态…"
 }
 
@@ -416,6 +479,13 @@ struct SettingsView: View {
                 if state.busy { ProgressView().controlSize(.small) }
             }
             if !state.status.isEmpty { Text(state.status).font(.callout).textSelection(.enabled) }
+            Button("复制给智能体") {
+                let message = installation.assistantPrompt(status: state.diagnostic, preset: preset)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(message, forType: .string)
+                state.status = "已复制诊断提示词，可粘贴到 WorkBuddy 等智能体。"
+            }
+            .help("复制版本、检测结果和排查任务")
             Text("飞书更新后，点「应用并重启飞书」。若飞书弹出退出确认，请确认。已知组件直接应用，新组件会尝试适配并备份。")
                 .font(.caption).foregroundStyle(.secondary)
         }
@@ -436,6 +506,7 @@ struct SettingsView: View {
     func runManaged(_ operation: @escaping () throws -> String) {
         guard !state.busy else { return }
         state.busy = true
+        state.diagnostic = nil
         state.status = "正在检查飞书。如出现退出确认，请确认后等待应用完成。"
         let running = installation.running
         running.forEach { _ = $0.terminate() }
@@ -447,22 +518,28 @@ struct SettingsView: View {
             guard installation.running.isEmpty else {
                 DispatchQueue.main.async {
                     state.status = "飞书仍在运行。确认退出后，可再点一次应用。"
+                    state.diagnostic = state.status
                     state.busy = false
                 }
                 return
             }
             let result: String
             let succeeded: Bool
+            let diagnostic: String?
             do {
                 result = try operation() + "。"
                 succeeded = true
+                diagnostic = nil
             } catch {
                 result = error.localizedDescription
                 succeeded = false
+                let code = (error as NSError).code
+                diagnostic = (error as? SettingsError)?.errorDescription ?? "应用失败，系统错误码 \(code)"
             }
             DispatchQueue.main.async {
                 let shouldOpen = succeeded || !running.isEmpty
                 let launchRequested = !shouldOpen || NSWorkspace.shared.open(installation.app)
+                state.diagnostic = diagnostic
                 state.status = launchRequested ? result : result + " 无法请求打开飞书，请用「打开飞书」重试。"
                 updateState()
                 state.busy = false
