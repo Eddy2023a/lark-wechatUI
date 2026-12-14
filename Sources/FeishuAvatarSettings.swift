@@ -217,6 +217,28 @@ struct FeishuInstallation {
         })
     }
 
+    func searchAssets(_ variant: String, at profile: URL?) throws -> [String: Data] {
+        guard let resources = profile ?? Bundle.main.resourceURL else { return [:] }
+        let manifest = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: resources.appendingPathComponent("assets.json")))
+        var result: [String: Data] = [:]
+        for (key, path) in manifest {
+            let file = resources.appendingPathComponent("\(variant)-\(key).asset")
+            if fm.fileExists(atPath: file.path) { result[path] = try Data(contentsOf: file) }
+        }
+        return result
+    }
+
+    func quickSearchStatus() -> (supported: Bool, enabled: Bool) {
+        guard let source = try? Archive(archive),
+              let recipes = matchingRecipes(source, includePatched: true) else { return (false, false) }
+        for recipe in recipes.values where recipe.variants["searchOnly"] != nil {
+            let hash = (try? source.data(at: recipe.path)).map(digest)
+            return (true, hash == recipe.variants["searchOnly"]?.sha256 ||
+                hash == recipe.variants["full"]?.sha256 || hash == recipe.previousFull)
+        }
+        return (false, false)
+    }
+
     func profileDirectory() throws -> URL {
         try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
             .appendingPathComponent("FeishuAvatarSettings/Profiles")
@@ -272,7 +294,13 @@ struct FeishuInstallation {
         for profile in availableProfiles() {
             for preset in AvatarPreset.allCases {
                 guard let expected = try? assets(preset, at: profile) else { continue }
-                if expected.allSatisfy({ path, target in (try? source.data(at: path)) == target }) {
+                let overlay = try? searchAssets(
+                    preset == .full ? "fullWithoutSearch" : "searchOnly", at: profile
+                )
+                if expected.allSatisfy({ path, target in
+                    guard let current = try? source.data(at: path) else { return false }
+                    return current == target || current == overlay?[path]
+                }) {
                     return "当前样式 · " + preset.title
                 }
             }
@@ -305,7 +333,7 @@ struct FeishuInstallation {
         """
     }
 
-    func prepare(_ preset: AvatarPreset) throws -> Data? {
+    func prepare(_ preset: AvatarPreset, quickSearch: Bool = false) throws -> Data? {
         let profiles = try profileDirectory()
         try fm.createDirectory(at: profiles, withIntermediateDirectories: true)
         let name = UUID().uuidString
@@ -314,17 +342,24 @@ struct FeishuInstallation {
         defer { try? fm.removeItem(at: temporary) }
         let source = try Archive(archive)
         if let recipes = matchingRecipes(source, includePatched: true) {
+            if quickSearch && !recipes.values.contains(where: { $0.variants["searchOnly"] != nil }) {
+                throw SettingsError("当前飞书构建暂不支持消息栏快捷搜索。")
+            }
             try materialize(recipes, from: source, at: temporary)
             let previous = Dictionary(uniqueKeysWithValues: recipes.values.compactMap { recipe in
                 recipe.previousFull.map { (recipe.path, $0) }
             })
-            let result = try patchForProfile(preset, at: temporary, previous: previous)
-            if result == nil, availableProfiles().contains(where: { (try? compatibleProfile(preset, at: $0)) != nil }) {
+            let result = try patchForProfile(preset, at: temporary, previous: previous, quickSearch: quickSearch)
+            if result == nil, availableProfiles().contains(where: { profile in
+                guard (try? searchAssets("searchOnly", at: profile).isEmpty) == false else { return false }
+                return (try? patchForProfile(preset, at: profile, quickSearch: quickSearch) == nil) == true
+            }) {
                 return nil
             }
             try fm.moveItem(at: temporary, to: destination)
             return result
         }
+        if quickSearch { throw SettingsError("当前飞书构建暂不支持消息栏快捷搜索。") }
         for profile in availableProfiles() {
             if let result = try? compatibleProfile(preset, at: profile) { return result }
         }
@@ -362,16 +397,25 @@ struct FeishuInstallation {
         return .some(try patchForProfile(preset, at: profile))
     }
 
-    func patchForProfile(_ preset: AvatarPreset, at profile: URL?, previous: [String: String] = [:]) throws -> Data? {
+    func patchForProfile(_ preset: AvatarPreset, at profile: URL?, previous: [String: String] = [:], quickSearch: Bool = false) throws -> Data? {
         var source = try Archive(archive)
         let stock = try assets(.original, at: profile)
         let shape = try assets(.shape, at: profile)
         let full = try assets(.full, at: profile)
-        let desired = switch preset { case .full: full; case .shape: shape; case .original: stock }
+        let fullWithoutSearch = try searchAssets("fullWithoutSearch", at: profile)
+        let searchOnly = try searchAssets("searchOnly", at: profile)
+        var desired = switch preset { case .full: full; case .shape: shape; case .original: stock }
+        if preset == .full && !quickSearch {
+            desired.merge(fullWithoutSearch) { _, replacement in replacement }
+        } else if preset != .full && quickSearch {
+            desired.merge(searchOnly) { _, replacement in replacement }
+        }
         var replacements: [String: Data] = [:]
         for (path, target) in desired {
             let current = try source.data(at: path)
-            guard current == stock[path] || current == shape[path] || current == full[path] || previous[path] == digest(current) else {
+            guard current == stock[path] || current == shape[path] || current == full[path] ||
+                current == fullWithoutSearch[path] || current == searchOnly[path] ||
+                previous[path] == digest(current) else {
                 throw SettingsError("当前飞书的消息组件与内置样式不兼容，安装文件未改动。")
             }
             if current != target { replacements[path] = target }
@@ -379,11 +423,11 @@ struct FeishuInstallation {
         return replacements.isEmpty ? nil : try source.replacing(replacements)
     }
 
-    func apply(_ preset: AvatarPreset) throws -> Bool {
+    func apply(_ preset: AvatarPreset, quickSearch: Bool) throws -> Bool {
         guard running.isEmpty else { throw SettingsError("请先完全退出飞书，再应用设置。") }
         let target = archive
         let previous = try Data(contentsOf: target)
-        guard let patched = try prepare(preset) else { return false }
+        guard let patched = try prepare(preset, quickSearch: quickSearch) else { return false }
         let backupRoot = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
             .appendingPathComponent("FeishuAvatarSettings/Backups")
         try fm.createDirectory(at: backupRoot, withIntermediateDirectories: true)
@@ -425,6 +469,8 @@ struct FeishuInstallation {
 
 final class SettingsState: ObservableObject {
     @Published var blocked: Bool?
+    @Published var searchSupported = false
+    @Published var searchEnabled = false
     @Published var busy = false
     @Published var status = ""
     @Published var diagnostic: String?
@@ -433,6 +479,7 @@ final class SettingsState: ObservableObject {
 
 struct SettingsView: View {
     let installation = FeishuInstallation()
+    @AppStorage("quickSearch") private var quickSearch = false
     @AppStorage("avatarPreset") private var preset: AvatarPreset = .full
     @StateObject private var state = SettingsState()
 
@@ -457,10 +504,20 @@ struct SettingsView: View {
                     }
                     Text("会话列表 44 × 44，聊天头像沿用原尺寸。飞书运行时，显示到期的群拼图约每 24 小时刷新一次。设置 App 无需常驻。")
                         .font(.callout).foregroundStyle(.secondary)
+                    Toggle("启用消息栏快捷搜索", isOn: $quickSearch)
+                        .toggleStyle(.checkbox)
+                        .disabled(!state.searchSupported)
+                    Text(state.searchSupported
+                         ? (state.searchEnabled ? "快捷搜索当前已启用。" : "勾选后，点「应用并重启飞书」生效。")
+                         : "当前飞书构建暂不支持快捷搜索，可以继续应用头像样式。")
+                        .font(.callout).foregroundStyle(.secondary)
                     Button("应用并重启飞书") {
                         let selected = preset
+                        let enableSearch = state.searchSupported && quickSearch
                         runManaged {
-                            try installation.apply(selected) ? "已应用" + selected.title : "当前已是所选头像样式"
+                            let changed = try installation.apply(selected, quickSearch: enableSearch)
+                            let style = changed ? "已应用" + selected.title : "当前已是所选头像样式"
+                            return style + (enableSearch ? "，快捷搜索已启用" : "")
                         }
                     }.buttonStyle(.borderedProminent)
                 }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
@@ -520,6 +577,10 @@ struct SettingsView: View {
     func updateState() {
         state.blocked = (try? installation.updateMode()).map { $0 & 0o111 == 0 }
         state.avatarState = installation.inspectAvatarState()
+        let status = installation.quickSearchStatus()
+        if UserDefaults.standard.object(forKey: "quickSearch") == nil { quickSearch = status.enabled }
+        state.searchSupported = status.supported
+        state.searchEnabled = status.enabled
     }
 
     func runManaged(_ operation: @escaping () throws -> String) {
@@ -585,7 +646,10 @@ struct AvatarSettingsApp: App {
                     profile = nil
                 }
                 for preset in AvatarPreset.allCases {
-                    let expected = try installation.assets(preset, at: profile)
+                    var expected = try installation.assets(preset, at: profile)
+                    if preset == .full {
+                        expected.merge(try installation.searchAssets("fullWithoutSearch", at: profile)) { _, replacement in replacement }
+                    }
                     let patched = try installation.prepare(preset)
                     if let patched {
                         let temp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
@@ -600,6 +664,22 @@ struct AvatarSettingsApp: App {
                             throw SettingsError("缺少需要写入的补丁。")
                         }
                     }
+                }
+                if installation.quickSearchStatus().supported, let profile {
+                    let stockArchive = try Data(contentsOf: installation.archive)
+                    defer { try? stockArchive.write(to: installation.archive, options: .atomic) }
+                    for preset in AvatarPreset.allCases {
+                        for enabled in [true, false] {
+                            guard let change = try installation.patchForProfile(preset, at: profile, quickSearch: enabled) else {
+                                throw SettingsError("快捷搜索开关未修改消息资源。")
+                            }
+                            try change.write(to: installation.archive, options: .atomic)
+                            guard installation.quickSearchStatus().enabled == enabled else {
+                                throw SettingsError("快捷搜索状态回读失败。")
+                            }
+                        }
+                    }
+                    print("Quick search activation and removal verified for all avatar presets")
                 }
                 let mode = try installation.updateMode()
                 try installation.setUpdateBlocked(true)
