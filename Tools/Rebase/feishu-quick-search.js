@@ -25,7 +25,7 @@ const LocalQuickSearch = (() => {
   .local-quick-search input{box-sizing:border-box;width:100%;height:30px;padding:0 9px 0 27px;border:1px solid var(--line-border-component,#d6d8db);border-radius:8px;font:inherit;font-size:12px;background:var(--bg-body,#fff);color:var(--text-title,#1f2329)}
   .local-quick-search input:focus{outline:2px solid var(--primary-pri-500,#3370ff);outline-offset:-1px}
   .local-quick-panel{position:fixed;z-index:2147483600;display:flex;flex-direction:column;max-height:var(--quick-space);overflow:hidden;border:1px solid var(--line-border-component,#dddfe3);border-radius:10px;background:var(--bg-body,#fff);color:var(--text-title,#1f2329);box-shadow:0 6px 24px rgba(0,0,0,.15);font-size:13px}
-  .local-quick-results{overflow:auto;min-height:0;padding:5px 7px}
+  .local-quick-results{overflow-y:auto;overscroll-behavior-y:contain;scrollbar-gutter:stable;min-height:0;padding:5px 7px}
   .local-quick-avatar{position:relative;flex:none;width:32px;height:32px;overflow:hidden;border-radius:8px;background:var(--fill-tag,#e8efff);color:var(--primary-content-default,#3265cf);display:grid;place-items:center;font-size:11px;font-weight:650}
   .local-quick-avatar>:is(div,span):not(.local-group-avatar-mosaic),.local-quick-avatar>:is(div,span):not(.local-group-avatar-mosaic) :is(.avatar,.ud__avatar,.larkc-avatar,.larkw-avatar){border-radius:8px!important;overflow:hidden}
   .local-quick-avatar:not(:has(.local-group-avatar-mosaic)) img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:8px!important}
@@ -36,7 +36,7 @@ const LocalQuickSearch = (() => {
   .local-quick-label:not(:first-child){margin-top:4px;border-top:1px solid var(--line-divider-default,rgba(120,130,145,.18))}
   .local-quick-label{padding:8px 8px 4px;font-weight:600;color:var(--text-caption,#646a73);font-size:11px}
   .local-quick-row{display:flex;align-items:center;gap:9px;width:100%;text-align:left;cursor:pointer;background:none;border:0;color:inherit;font:inherit;padding:7px 8px;border-radius:6px}
-  .local-quick-row:hover,.local-quick-row:focus-visible{background:var(--fill-hover,#eff0f1)}
+  .local-quick-row:hover,.local-quick-row:focus-visible,.local-quick-row[data-active="true"]{background:var(--fill-hover,#eff0f1)}
   .local-quick-title,.local-quick-sub{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .local-quick-sub,.local-quick-empty{color:var(--text-caption,#646a73);font-size:11px}
   .local-quick-empty{padding:6px 8px 9px}
@@ -94,14 +94,14 @@ const LocalQuickSearch = (() => {
   async function search(query, kind, memberId) {
     const types = n(868828);
     const type = types.GF[kind];
-    const item = memberId
-      ? {type, entityFilter:{groupChatFilter:{chatMemberIds:[memberId],searchTypes:[],searchShield:true,needFrozenChat:true}}}
+    const item = kind === "GROUP_CHAT"
+      ? {type, entityFilter:{groupChatFilter:{...(memberId ? {chatMemberIds:[memberId]} : {}),searchTypes:[],searchShield:true,needFrozenChat:true}}}
       : kind === "MESSAGE" ? {type,entityFilter:{messageFilter:{}}} : {type,entitySelector:{userSelector:{relationTag:true}}};
     const seq = ++sequence;
     const result = await n(729396).px(n(601686).XsU, {header:{
       query, sessionSeqId:seq, searchSession:`LARKW_MENTION_SEARCH-LOCAL-${seq}`,
       searchContext:{entityItems:[item],commonFilter:{includeOuterTenant:false,useExtendedSearchV2:true},
-        ...(memberId ? {tagName:"SEARCH_CHATS_IN_ADVANCE_SCENE",requestSource:types.CR.COMBINE_SERVER_AND_HOLD} : kind === "MESSAGE" ? {tagName:"SEARCH_MESSAGES",requestSource:types.CR.COMBINE_SERVER_AND_HOLD} : {})},
+        ...(kind === "GROUP_CHAT" ? {tagName:"SEARCH_CHATS_IN_ADVANCE_SCENE",requestSource:types.CR.COMBINE_SERVER_AND_HOLD} : kind === "MESSAGE" ? {tagName:"SEARCH_MESSAGES",requestSource:types.CR.COMBINE_SERVER_AND_HOLD} : {})},
       isForce:true, titleLayout:{width:200},summaryLayout:{width:202},queryLen:query.length,
       locale:"zh_CN", extraParams:{explanationTagEnable:true}
     }});
@@ -138,6 +138,8 @@ const LocalQuickSearch = (() => {
     const [open, setOpen] = React.useState(false);
     const [composing, setComposing] = React.useState(false);
     const [people, setPeople] = React.useState([]);
+    const [namedGroups, setNamedGroups] = React.useState([]);
+    const [namedGroupsPending, setNamedGroupsPending] = React.useState(false);
     const [groups, setGroups] = React.useState([]);
     const [showAllGroups, setShowAllGroups] = React.useState(false);
     const [messages, setMessages] = React.useState([]);
@@ -147,14 +149,21 @@ const LocalQuickSearch = (() => {
     const [rect, setRect] = React.useState(null);
     const field = React.useRef(null);
     const panel = React.useRef(null);
+    const [activeRow, setActiveRow] = React.useState("");
+    const resultId = "local-quick-search-results";
     const query = value.trim();
     React.useEffect(() => {
       if (!open || !query || composing) return;
       let live = true;
       setPending(true);
       setMessagePending(true);
+      setNamedGroupsPending(true);
       setIssue("");
       const timer = setTimeout(async () => {
+        cached("group-name:"+query,()=>search(query,"GROUP_CHAT"))
+          .then(items=>{if(live)setNamedGroups(items.slice(0,groupLimit));})
+          .catch(()=>{if(live)setIssue("部分结果未加载，可试试全局搜索。");})
+          .finally(()=>{if(live)setNamedGroupsPending(false);});
         try {
           cached("message:"+query,()=>search(query,"MESSAGE"))
             .then(items=>{if(live)setMessages(items.slice(0,5));})
@@ -177,15 +186,18 @@ const LocalQuickSearch = (() => {
         } finally {
           if (live) setPending(false);
         }
-      }, ["user:","message:"].every(prefix => (cache.get(prefix+query)?.until || 0) > Date.now()) ? 0 : 120);
+      }, ["user:","message:","group-name:"].every(prefix => (cache.get(prefix+query)?.until || 0) > Date.now()) ? 0 : 120);
       return () => {live = false; clearTimeout(timer)};
     }, [open,query,composing]);
 
     const close = React.useCallback(() => {
       setOpen(false);
       setValue("");
+      setActiveRow("");
       setComposing(false);
       setPeople([]);
+      setNamedGroups([]);
+      setNamedGroupsPending(false);
       setGroups([]);
       setShowAllGroups(false);
       setMessages([]);
@@ -221,6 +233,19 @@ const LocalQuickSearch = (() => {
       catch { setIssue("飞书没有打开目标，可试试全局搜索。"); }
     }
 
+    function navigate(event) {
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      const rows = Array.from(panel.current?.querySelectorAll("button") || []);
+      if (!rows.length) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const index = rows.findIndex(row => row.id === activeRow);
+      const next = event.key === "ArrowDown" ? rows[index + 1] : rows[index < 0 ? rows.length - 1 : index - 1];
+      if (!next) return;
+      setActiveRow(next.id);
+      next.scrollIntoView({block:"nearest"});
+    }
+
     function highlight(text) {
       const index = text.toLowerCase().indexOf(query.toLowerCase());
       if (!query || index < 0) return text;
@@ -229,47 +254,59 @@ const LocalQuickSearch = (() => {
 
     function row(item, detail, action) {
       const title = item.title || "聊天消息";
-      return jsx("button",{type:"button",className:"local-quick-row",onClick:() => perform(action),
+      const id = resultId + "-" + item.kind + "-" + item.id;
+      return jsx("button",{id,"data-active":id === activeRow,type:"button",className:"local-quick-row",onClick:() => perform(action),
         children:[jsx(ResultAvatar,{item,title}),
           jsx("span",{className:"local-quick-copy",children:[
             jsx("span",{className:"local-quick-title",children:highlight(title)}),
             detail && jsx("span",{className:"local-quick-sub",children:highlight(detail)})]})]},item.id);
     }
 
+    const namedGroupIds = new Set(namedGroups.map(group => group.id));
+    const relatedGroups = groups.filter(group => !namedGroupIds.has(group.id));
+
     let dropdown = null;
     if (open && rect) {
-      dropdown = n(738308).createPortal(jsx("div",{ref:panel,className:"local-quick-panel",style:rect,
-        onKeyDown:event=>{if(event.key==="Escape"){event.stopPropagation();field.current?.focus();close()}},
+      dropdown = n(738308).createPortal(jsx("div",{ref:panel,className:"local-quick-panel",id:resultId,style:rect,
+        onKeyDown:event=>{if(event.key==="Escape"){event.stopPropagation();field.current?.focus();close()}else navigate(event)},
         children:[
           query && jsx("div",{className:"local-quick-results",children:[
             jsx("div",{className:"local-quick-label",children:"通讯录"}),
             ...people.map(person=>row(person,person.detail,()=>openContact(person))),
             people.length === 0 && jsx("div",{className:"local-quick-empty",children:pending?"正在搜索…":"没有匹配的联系人"}),
+            jsx("div",{className:"local-quick-label",children:"群聊"}),
+            ...namedGroups.map(group=>row(group,group.detail,()=>openChat(group.id))),
+            namedGroups.length === 0 && jsx("div",{className:"local-quick-empty",children:namedGroupsPending?"正在查找群聊…":"没有匹配的群名"}),
             jsx("div",{className:"local-quick-label",children:"包含该成员的群"}),
-            ...(showAllGroups ? groups : groups.slice(0,4)).map(group=>row(group,"包含："+group.person,()=>openChat(group.id))),
-            groups.length > 4 && jsx("button",{type:"button",className:"local-quick-row",onClick:()=>setShowAllGroups(!showAllGroups),
-              children:showAllGroups ? "收起群聊" : `展开其余 ${groups.length-4} 个群`}),
-            groups.length === 0 && jsx("div",{className:"local-quick-empty",children:pending?"正在查询…":"暂无结果，试试输入完整姓名"}),
+            ...(showAllGroups ? relatedGroups : relatedGroups.slice(0,4)).map(group=>row(group,"包含："+group.person,()=>openChat(group.id))),
+            relatedGroups.length > 4 && jsx("button",{type:"button",className:"local-quick-row",id:resultId+"-expand","data-active":activeRow===resultId+"-expand",onClick:()=>setShowAllGroups(!showAllGroups),
+              children:showAllGroups ? "收起群聊" : `展开其余 ${relatedGroups.length-4} 个群`}),
+            relatedGroups.length === 0 && jsx("div",{className:"local-quick-empty",children:pending?"正在查询…":"暂无结果，试试输入完整姓名"}),
             jsx("div",{className:"local-quick-label",children:"聊天内容"}),
             ...messages.map(message=>row(message,message.detail,()=>message.message?.chatId
               ? openChat(message.message.chatId,message.message) : openGlobal(query))),
             messages.length === 0 && jsx("div",{className:"local-quick-empty",children:messagePending?"正在查消息…":"没有匹配的聊天内容"}),
             issue && jsx("div",{className:"local-quick-empty",role:"status",children:issue})
           ]}),
-          jsx("button",{type:"button",className:"local-quick-row local-quick-global",onClick:()=>perform(()=>openGlobal(query)),children:"全局搜索"})
+          jsx("button",{type:"button",className:"local-quick-row local-quick-global",id:resultId+"-global","data-active":activeRow===resultId+"-global",onClick:()=>perform(()=>openGlobal(query)),children:"全局搜索"})
         ]}), document.body);
     }
     return jsx("div",{className:"local-quick-search",onMouseDown:event=>event.stopPropagation(),children:[
       jsx("style",{children:styles}),
       jsx("input",{ref:field,type:"search",placeholder:"搜索联系人、群和消息", "aria-label":"搜索联系人、群和消息",
-        "aria-expanded":open,value,onFocus:show,onClick:show,
+        "aria-expanded":open,"aria-controls":open ? resultId : undefined,"aria-activedescendant":activeRow || undefined,value,onFocus:show,onClick:show,
         onCompositionStart:()=>setComposing(true),onCompositionEnd:()=>setComposing(false),
-        onChange:event=>{setValue(event.target.value);setPeople([]);setGroups([]);setShowAllGroups(false);setMessages([]);setIssue("");show()},
+        onChange:event=>{setValue(event.target.value);setActiveRow("");setPeople([]);setNamedGroups([]);setGroups([]);setShowAllGroups(false);setMessages([]);setIssue("");show()},
         onKeyDown:event=>{
           if (event.nativeEvent.isComposing) return;
           if (event.key==="Escape") {event.stopPropagation();close();}
-          if (event.key==="ArrowDown") {event.preventDefault();panel.current?.querySelector("button")?.focus();}
-          if (event.key==="Enter" && event.metaKey) {event.preventDefault();perform(()=>openGlobal(query));}
+          navigate(event);
+          if (event.key==="Enter" && (event.metaKey || activeRow)) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.metaKey) perform(()=>openGlobal(query));
+            else document.getElementById(activeRow)?.click();
+          }
         }}),dropdown]});
   };
 })();
