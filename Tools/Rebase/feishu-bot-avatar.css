@@ -1,0 +1,28 @@
+/* Preserve the size of native avatar slots while matching the local shape. */
+:is(.feed-shortcut-item,.a6cd1b7d,.chatWindow_avatar,.chatWindow_avatar_wrapper,.message-avatar,.local-quick-avatar) :is(.avatarEnhance,.avatar,.ud__avatar,.larkc-avatar,.larkw-avatar) {
+  border-radius:8px!important;
+}
+:is(.feed-shortcut-item,.a6cd1b7d,.chatWindow_avatar,.chatWindow_avatar_wrapper,.message-avatar) :is(.avatarEnhance,.avatar,.ud__avatar,.larkc-avatar,.larkw-avatar) img,
+img:is([alt="doubao avatar" i],[alt="dola avatar" i]),
+:is(span,div,button):has(>img:is([alt="doubao avatar" i],[alt="dola avatar" i])) {
+  border-radius:8px!important;
+  clip-path:none!important;
+}
+.feed-shortcut-item :is(.doubaoAvatar,.ud-doubao-conversation-avatar),
+.feed-shortcut-item :is(.doubaoAvatar,.ud-doubao-conversation-avatar) img {
+  border-radius:8px!important;
+  clip-path:none!important;
+  mask:none!important;
+  overflow:hidden;
+}
+.feed-shortcut-item :is(.doubaoAvatar,.ud-doubao-conversation-avatar) {
+  background:var(--bg-filler, #f2f3f5);
+}
+
+/* Only the mosaic container has rounded corners. */
+.local-group-avatar-mosaic .local-group-avatar-tile :is(span,div,img,svg),
+.feed-shortcut-item .local-group-avatar-mosaic .local-group-avatar-tile :is(span,div,img,svg) {
+  border-radius:0!important;
+  clip-path:none!important;
+  mask:none!important;
+}

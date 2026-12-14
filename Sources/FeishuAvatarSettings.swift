@@ -177,6 +177,7 @@ struct ResourceRecipe: Decodable {
     let path: String
     let sha256: String
     let variants: [String: Variant]
+    let previousFull: String?
 
     func build(_ variant: Variant, from original: Data) throws -> Data {
         var result = Data()
@@ -227,7 +228,7 @@ struct FeishuInstallation {
             + cached.filter { $0.lastPathComponent.hasPrefix("profile-") }
     }
 
-    func matchingRecipes(_ archive: Archive) -> [String: ResourceRecipe]? {
+    func matchingRecipes(_ archive: Archive, includePatched: Bool = false) -> [String: ResourceRecipe]? {
         guard let root = Bundle.main.resourceURL else { return nil }
         for name in ["recipes-dec10", "recipes"] {
             let url = root.appendingPathComponent("Recipes/" + name + ".json")
@@ -235,7 +236,10 @@ struct FeishuInstallation {
                let recipes = try? JSONDecoder().decode([String: ResourceRecipe].self, from: data),
                !recipes.isEmpty, recipes.values.allSatisfy({ recipe in
                    guard let bytes = try? archive.data(at: recipe.path) else { return false }
-                   return digest(bytes) == recipe.sha256
+                   let hash = digest(bytes)
+                   return hash == recipe.sha256 || (includePatched && (
+                       hash == recipe.previousFull || recipe.variants.values.contains { $0.sha256 == hash }
+                   ))
                }) { return recipes }
         }
         return nil
@@ -244,8 +248,17 @@ struct FeishuInstallation {
     func materialize(_ recipes: [String: ResourceRecipe], from source: Archive, at destination: URL) throws {
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
         for (name, recipe) in recipes {
-            let original = try source.data(at: recipe.path)
-            guard digest(original) == recipe.sha256 else { throw SettingsError("原始资源校验失败。") }
+            let current = try source.data(at: recipe.path)
+            let original: Data
+            if digest(current) == recipe.sha256 {
+                original = current
+            } else if let cached = availableProfiles().lazy.compactMap({ profile in
+                try? self.assets(.original, at: profile)[recipe.path]
+            }).first(where: { digest($0) == recipe.sha256 }) {
+                original = cached
+            } else {
+                throw SettingsError("找不到这一飞书构建的原始资源。请先恢复原版资源，再应用新样式。")
+            }
             try original.write(to: destination.appendingPathComponent("original-\(name).asset"))
             for (preset, variant) in recipe.variants {
                 try recipe.build(variant, from: original).write(to: destination.appendingPathComponent("\(preset)-\(name).asset"))
@@ -293,9 +306,6 @@ struct FeishuInstallation {
     }
 
     func prepare(_ preset: AvatarPreset) throws -> Data? {
-        for profile in availableProfiles() {
-            if let result = try? compatibleProfile(preset, at: profile) { return result }
-        }
         let profiles = try profileDirectory()
         try fm.createDirectory(at: profiles, withIntermediateDirectories: true)
         let name = UUID().uuidString
@@ -303,11 +313,20 @@ struct FeishuInstallation {
         let destination = profiles.appendingPathComponent("profile-" + name)
         defer { try? fm.removeItem(at: temporary) }
         let source = try Archive(archive)
-        if let recipes = matchingRecipes(source) {
+        if let recipes = matchingRecipes(source, includePatched: true) {
             try materialize(recipes, from: source, at: temporary)
-            let result = try patchForProfile(preset, at: temporary)
+            let previous = Dictionary(uniqueKeysWithValues: recipes.values.compactMap { recipe in
+                recipe.previousFull.map { (recipe.path, $0) }
+            })
+            let result = try patchForProfile(preset, at: temporary, previous: previous)
+            if result == nil, availableProfiles().contains(where: { (try? compatibleProfile(preset, at: $0)) != nil }) {
+                return nil
+            }
             try fm.moveItem(at: temporary, to: destination)
             return result
+        }
+        for profile in availableProfiles() {
+            if let result = try? compatibleProfile(preset, at: profile) { return result }
         }
         guard let resources = Bundle.main.resourceURL else { throw SettingsError("找不到本地补丁生成器。") }
         let script = resources.appendingPathComponent("Rebase/rebase_profile.py")
@@ -343,7 +362,7 @@ struct FeishuInstallation {
         return .some(try patchForProfile(preset, at: profile))
     }
 
-    func patchForProfile(_ preset: AvatarPreset, at profile: URL?) throws -> Data? {
+    func patchForProfile(_ preset: AvatarPreset, at profile: URL?, previous: [String: String] = [:]) throws -> Data? {
         var source = try Archive(archive)
         let stock = try assets(.original, at: profile)
         let shape = try assets(.shape, at: profile)
@@ -352,7 +371,7 @@ struct FeishuInstallation {
         var replacements: [String: Data] = [:]
         for (path, target) in desired {
             let current = try source.data(at: path)
-            guard current == stock[path] || current == shape[path] || current == full[path] else {
+            guard current == stock[path] || current == shape[path] || current == full[path] || previous[path] == digest(current) else {
                 throw SettingsError("当前飞书的消息组件与内置样式不兼容，安装文件未改动。")
             }
             if current != target { replacements[path] = target }
