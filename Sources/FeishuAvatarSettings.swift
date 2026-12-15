@@ -472,6 +472,7 @@ final class SettingsState: ObservableObject {
     @Published var searchSupported = false
     @Published var searchEnabled = false
     @Published var busy = false
+    @Published var showSetup = false
     @Published var needsTools = false
     @Published var environment = ""
     @Published var status = ""
@@ -514,20 +515,9 @@ struct SettingsView: View {
                          ? (state.searchEnabled ? "快捷搜索当前已启用。" : "勾选后，点「应用并重启飞书」生效。")
                          : "当前飞书构建暂不支持快捷搜索，可以继续应用头像样式。")
                         .font(.callout).foregroundStyle(.secondary)
-                    Button("一键启用快捷搜索") {
-                        let selected = preset
-                        runManaged {
-                            _ = try installation.apply(selected, quickSearch: true)
-                            guard installation.quickSearchStatus().enabled else {
-                                throw SettingsError("快捷搜索资源回读失败。")
-                            }
-                            DispatchQueue.main.async { quickSearch = true }
-                            return "已验证快捷搜索资源，正在打开飞书"
-                        }
-                    }
-                    .disabled(!state.searchSupported)
-                    if state.needsTools {
-                        Button("安装缺失的适配依赖") { installMissingTools() }
+                    Button("打开分步设置") {
+                        updateState()
+                        state.showSetup = true
                     }
                     Button("应用并重启飞书") {
                         let selected = preset
@@ -586,6 +576,58 @@ struct SettingsView: View {
         .padding(24)
         .frame(width: 460)
         .disabled(state.busy)
+        .sheet(isPresented: $state.showSetup) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("飞书设置向导").font(.title2.bold())
+                GroupBox("1. 检测飞书") {
+                    Text(state.environment).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                GroupBox("2. 安装兼容版本") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if state.searchSupported {
+                            Text("当前飞书可用，跳过安装。")
+                        } else {
+                            Text("请选择已验证兼容的飞书构建。8.10.10 正在等待会话实测。")
+                            Link("打开飞书官方下载页", destination: URL(string: "https://www.feishu.cn/download")!)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                GroupBox("3. 检查依赖") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if state.searchSupported {
+                            Text("快捷搜索使用内置配方，跳过依赖安装。")
+                        } else if state.needsTools {
+                            Text("头像自动适配需要 Python 和 Node.js。")
+                            Button("安装缺失的头像适配依赖") { installMissingTools() }
+                        } else {
+                            Text("当前无需安装依赖。")
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                GroupBox("4. 应用并验证") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(state.searchEnabled ? "已检测到快捷搜索补丁。" : "应用后会回读资源并打开飞书。")
+                        Button("一键启用快捷搜索") {
+                            let selected = preset
+                            runManaged {
+                                _ = try installation.apply(selected, quickSearch: true)
+                                guard installation.quickSearchStatus().enabled else {
+                                    throw SettingsError("快捷搜索资源回读失败。")
+                                }
+                                DispatchQueue.main.async { quickSearch = true }
+                                return "已验证快捷搜索资源。请在飞书消息栏检查搜索框"
+                            }
+                        }.buttonStyle(.borderedProminent).disabled(!state.searchSupported)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if !state.status.isEmpty { Text(state.status).font(.callout).textSelection(.enabled) }
+                HStack {
+                    Button("重新检测") { updateState() }
+                    Spacer()
+                    Button("关闭") { state.showSetup = false }
+                }
+            }.padding(24).frame(width: 475).disabled(state.busy)
+        }
         .onAppear { updateState() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !state.busy { updateState() }
