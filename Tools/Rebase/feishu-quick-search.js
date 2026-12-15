@@ -8,13 +8,17 @@ const LocalQuickSearch = (() => {
 
   function cached(key, fetch) {
     const found = cache.get(key);
-    if (found && Date.now() < found.until) return found.promise;
+    if (found && Date.now() < found.until) {
+      cache.delete(key);
+      cache.set(key,found);
+      return found.promise;
+    }
     const promise = fetch().catch(error => {
       if (cache.get(key)?.promise === promise) cache.delete(key);
       throw error;
     });
-    if (cache.size >= 40) cache.delete(cache.keys().next().value);
-    cache.set(key,{promise,until:Date.now()+30000});
+    if (cache.size >= 80) cache.delete(cache.keys().next().value);
+    cache.set(key,{promise,until:Date.now()+60000});
     return promise;
   }
   const styles = `
@@ -159,35 +163,44 @@ const LocalQuickSearch = (() => {
       setMessagePending(true);
       setNamedGroupsPending(true);
       setIssue("");
-      const timer = setTimeout(async () => {
-        cached("group-name:"+query,()=>search(query,"GROUP_CHAT"))
-          .then(items=>{if(live)setNamedGroups(items.slice(0,groupLimit));})
-          .catch(()=>{if(live)setIssue("部分结果未加载，可试试全局搜索。");})
-          .finally(()=>{if(live)setNamedGroupsPending(false);});
+      const timers = [];
+      function schedule(key, delay, request) {
+        if ((cache.get(key)?.until || 0) > Date.now()) request();
+        else timers.push(setTimeout(request,delay));
+      }
+      schedule("user:"+query,45,async () => {
         try {
-          cached("message:"+query,()=>search(query,"MESSAGE"))
-            .then(items=>{if(live)setMessages(items.slice(0,5));})
-            .catch(()=>{if(live)setIssue("部分结果未加载，可试试全局搜索。");})
-            .finally(()=>{if(live)setMessagePending(false);});
-          const users = (await cached("user:"+query,()=>search(query,"USER"))).slice(0,userLimit);
+          const people = (await cached("user:"+query,()=>search(query,"USER"))).slice(0,userLimit);
           if (!live) return;
-          setPeople(users);
-          const exact = users.find(person => person.title.toLowerCase() === query.toLowerCase());
-          const person = exact || (users.length === 1 ? users[0] : null);
+          setPeople(people);
+          const exact = people.find(person => person.title.toLowerCase() === query.toLowerCase());
+          const person = exact || (people.length === 1 ? people[0] : null);
           if (person) {
-            const matches = await cached("group:"+person.id+":"+query, async () => {
-              const results = await search("","GROUP_CHAT",person.id);
-              return results.length ? results : search(query,"GROUP_CHAT",person.id);
-            });
-            if (live) setGroups(matches.slice(0, groupLimit).map(group => ({...group, person:person.title})));
+            const groups = await cached("member-groups:"+person.id,()=>search("","GROUP_CHAT",person.id));
+            if (!live) return;
+            const matches = groups.length ? groups
+              : await cached("member-groups:"+person.id+":"+query,()=>search(query,"GROUP_CHAT",person.id));
+            if (live) setGroups(matches.slice(0,groupLimit).map(group=>({...group,person:person.title})));
           }
         } catch {
           if (live) setIssue("快捷查询未完成，可试试全局搜索。");
         } finally {
           if (live) setPending(false);
         }
-      }, ["user:","message:","group-name:"].every(prefix => (cache.get(prefix+query)?.until || 0) > Date.now()) ? 0 : 120);
-      return () => {live = false; clearTimeout(timer)};
+      });
+      schedule("group-name:"+query,85,() => {
+        cached("group-name:"+query,()=>search(query,"GROUP_CHAT"))
+          .then(items=>{if(live)setNamedGroups(items.slice(0,groupLimit));})
+          .catch(()=>{if(live)setIssue("部分结果未加载，可试试全局搜索。");})
+          .finally(()=>{if(live)setNamedGroupsPending(false);});
+      });
+      schedule("message:"+query,150,() => {
+        cached("message:"+query,()=>search(query,"MESSAGE"))
+          .then(items=>{if(live)setMessages(items);})
+          .catch(()=>{if(live)setIssue("部分结果未加载，可试试全局搜索。");})
+          .finally(()=>{if(live)setMessagePending(false);});
+      });
+      return () => {live = false; timers.forEach(clearTimeout);};
     }, [open,query,composing]);
 
     const close = React.useCallback(() => {
