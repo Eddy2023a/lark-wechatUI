@@ -202,6 +202,15 @@ struct FeishuInstallation {
     var framework: URL {
         app.appendingPathComponent("Contents/Frameworks/Lark Framework.framework/Versions/Current").resolvingSymlinksInPath()
     }
+    var displayVersion: String {
+        let manifest = framework.appendingPathComponent("Resources/manifest.json")
+        guard let data = try? Data(contentsOf: manifest),
+              let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let product = fields["appVersion"] as? String,
+              let build = Bundle(url: app)?.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        else { return version }
+        return "\(product)（\(build)）"
+    }
     var archive: URL { framework.appendingPathComponent("Resources/webcontent/messenger.asar") }
     var updater: URL { framework.appendingPathComponent("Libraries/darwin_updater") }
     var version: String { Bundle(url: app)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知版本" }
@@ -252,7 +261,7 @@ struct FeishuInstallation {
 
     func matchingRecipes(_ archive: Archive, includePatched: Bool = false) -> [String: ResourceRecipe]? {
         guard let root = Bundle.main.resourceURL else { return nil }
-        for name in ["recipes-dec10", "recipes"] {
+        for name in ["recipes-81010", "recipes-dec10", "recipes"] {
             let url = root.appendingPathComponent("Recipes/" + name + ".json")
             if let data = try? Data(contentsOf: url),
                let recipes = try? JSONDecoder().decode([String: ResourceRecipe].self, from: data),
@@ -473,6 +482,7 @@ final class SettingsState: ObservableObject {
     @Published var searchEnabled = false
     @Published var busy = false
     @Published var showSetup = false
+    @Published var setupSection = 0
     @Published var needsTools = false
     @Published var environment = ""
     @Published var status = ""
@@ -481,156 +491,187 @@ final class SettingsState: ObservableObject {
 }
 
 struct SettingsView: View {
+    private static let compatibleInstaller = URL(string: "https://sf3-cn.feishucdn.com/obj/ee-appcenter/3fd8c7d1/Feishu-darwin_arm64-8.10.10-signed.dmg")!
     let installation = FeishuInstallation()
     @AppStorage("quickSearch") private var quickSearch = false
     @AppStorage("avatarPreset") private var preset: AvatarPreset = .full
     @StateObject private var state = SettingsState()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 12) {
-                Image(systemName: "person.crop.square.filled.and.at.rectangle")
-                    .font(.system(size: 32)).foregroundStyle(Color.accentColor)
+        VStack(alignment: .leading, spacing: 24) {
+            HStack(spacing: 14) {
+                Image(nsImage: NSApplication.shared.applicationIconImage)
+                    .resizable().frame(width: 54, height: 54)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("lark-wechatUI").font(.title2.bold())
-                    Text("设置 App \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知") · 仅本机")
+                    Text("lark-wechatUI").font(.title.weight(.semibold))
+                    Text("飞书设置 · \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知")")
                         .foregroundStyle(.secondary)
-                    Text("飞书框架 \(installation.version)")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text(state.avatarState).font(.caption).foregroundStyle(.secondary)
-                    Text(state.environment).font(.caption).foregroundStyle(.secondary)
                 }
+                Spacer()
+                Button { updateState() } label: {
+                    Image(systemName: "arrow.clockwise")
+                }.help("重新检测")
             }
-            GroupBox {
-                VStack(alignment: .leading, spacing: 10) {
-                    Picker("头像样式", selection: $preset) {
-                        ForEach(AvatarPreset.allCases) { Text($0.title).tag($0) }
-                    }
-                    Text("会话列表 44 × 44，聊天头像沿用原尺寸。飞书运行时，显示到期的群拼图约每 24 小时刷新一次。设置 App 无需常驻。")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Toggle("启用消息栏快捷搜索", isOn: $quickSearch)
-                        .toggleStyle(.checkbox)
-                        .disabled(!state.searchSupported)
-                    Text(state.searchSupported
-                         ? (state.searchEnabled ? "快捷搜索当前已启用。" : "勾选后，点「应用并重启飞书」生效。")
-                         : "当前飞书构建暂不支持快捷搜索，可以继续应用头像样式。")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Button("打开分步设置") {
-                        updateState()
-                        state.showSetup = true
-                    }
-                    Button("应用并重启飞书") {
-                        let selected = preset
-                        let enableSearch = state.searchSupported && quickSearch
-                        runManaged {
-                            let changed = try installation.apply(selected, quickSearch: enableSearch)
-                            let style = changed ? "已应用" + selected.title : "当前已是所选头像样式"
-                            return style + (enableSearch ? "，快捷搜索已启用" : "")
-                        }
-                    }.buttonStyle(.borderedProminent)
-                }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(spacing: 0) {
+                setupRow(0, "第一步 · 飞书版本",
+                         hasFeishu ? "飞书 \(installation.displayVersion)" : "未安装飞书",
+                         icon: "shippingbox", tint: .teal, ready: hasFeishu)
+                connector
+                setupRow(1, "第二步 · 运行环境",
+                         state.searchSupported ? "环境就绪" : state.needsTools ? "缺少头像适配依赖" : "查看兼容性",
+                         icon: "gearshape", tint: .indigo, ready: state.searchSupported)
+                connector
+                setupRow(2, "第三步 · 设置",
+                         state.searchEnabled ? "快捷搜索已启用" : "头像和快捷搜索",
+                         icon: "slider.horizontal.3", tint: .purple, ready: state.searchEnabled)
             }
-            GroupBox {
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle("屏蔽飞书自动安装更新", isOn: Binding(
-                        get: { state.blocked ?? false },
-                        set: { enabled in
-                            runManaged {
-                                try installation.setUpdateBlocked(enabled)
-                                return enabled ? "已停止本机更新程序" : "已恢复本机更新程序"
-                            }
-                        }
-                    )).disabled(state.blocked == nil)
-                    Text("此开关控制本机更新程序。飞书仍可能显示更新提醒，也可以手动更换安装包。")
-                        .font(.callout).foregroundStyle(.secondary)
-                }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            HStack {
-                Button("退出飞书") {
-                    let running = installation.running
-                    if running.isEmpty { state.status = "飞书已退出。" }
-                    else {
-                        running.forEach { _ = $0.terminate() }
-                        state.status = "已请求退出。若飞书弹出确认窗口，请确认后再应用。"
-                    }
-                }
-                Button("打开飞书") {
-                    NSWorkspace.shared.openApplication(at: installation.app, configuration: .init()) { _, err in
-                        if let err { DispatchQueue.main.async { state.status = err.localizedDescription } }
+            .padding(16)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 18))
+
+            HStack(spacing: 12) {
+                Image(systemName: state.searchEnabled ? "checkmark.circle.fill" : "bolt.fill")
+                    .font(.title2)
+                    .foregroundStyle(state.searchEnabled ? Color.green : Color.orange)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(state.searchEnabled ? "快捷搜索已生效" : state.searchSupported ? "可以应用设置" : "检查飞书兼容性")
+                        .font(.headline)
+                    if !state.status.isEmpty {
+                        Text(state.status).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                     }
                 }
                 Spacer()
                 if state.busy { ProgressView().controlSize(.small) }
+                Button(state.searchEnabled ? "打开飞书" : state.searchSupported ? "应用设置" : "查看详情") {
+                    if state.searchEnabled { NSWorkspace.shared.open(installation.app) }
+                    else { openSetup(state.searchSupported ? 2 : 0) }
+                }.buttonStyle(.borderedProminent)
             }
-            if !state.status.isEmpty { Text(state.status).font(.callout).textSelection(.enabled) }
-            Button("复制给智能体") {
-                let message = installation.assistantPrompt(status: state.diagnostic, preset: preset)
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(message, forType: .string)
-                state.status = "已复制诊断提示词，可粘贴到 WorkBuddy 等智能体。"
-            }
-            .help("复制版本、检测结果和排查任务")
-            Text("飞书更新后，点「应用并重启飞书」。若飞书弹出退出确认，请确认。已知组件直接应用，新组件会尝试适配并备份。")
-                .font(.caption).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
         }
-        .padding(24)
-        .frame(width: 460)
+        .padding(28)
+        .frame(width: 540, height: 520)
         .disabled(state.busy)
-        .sheet(isPresented: $state.showSetup) {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("飞书设置向导").font(.title2.bold())
-                GroupBox("1. 检测飞书") {
-                    Text(state.environment).frame(maxWidth: .infinity, alignment: .leading)
-                }
-                GroupBox("2. 安装兼容版本") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if state.searchSupported {
-                            Text("当前飞书可用，跳过安装。")
-                        } else {
-                            Text("请选择已验证兼容的飞书构建。8.10.10 正在等待会话实测。")
-                            Link("打开飞书官方下载页", destination: URL(string: "https://www.feishu.cn/download")!)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-                GroupBox("3. 检查依赖") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if state.searchSupported {
-                            Text("快捷搜索使用内置配方，跳过依赖安装。")
-                        } else if state.needsTools {
-                            Text("头像自动适配需要 Python 和 Node.js。")
-                            Button("安装缺失的头像适配依赖") { installMissingTools() }
-                        } else {
-                            Text("当前无需安装依赖。")
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-                GroupBox("4. 应用并验证") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(state.searchEnabled ? "已检测到快捷搜索补丁。" : "应用后会回读资源并打开飞书。")
-                        Button("一键启用快捷搜索") {
-                            let selected = preset
-                            runManaged {
-                                _ = try installation.apply(selected, quickSearch: true)
-                                guard installation.quickSearchStatus().enabled else {
-                                    throw SettingsError("快捷搜索资源回读失败。")
-                                }
-                                DispatchQueue.main.async { quickSearch = true }
-                                return "已验证快捷搜索资源。请在飞书消息栏检查搜索框"
-                            }
-                        }.buttonStyle(.borderedProminent).disabled(!state.searchSupported)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if !state.status.isEmpty { Text(state.status).font(.callout).textSelection(.enabled) }
-                HStack {
-                    Button("重新检测") { updateState() }
-                    Spacer()
-                    Button("关闭") { state.showSetup = false }
-                }
-            }.padding(24).frame(width: 475).disabled(state.busy)
-        }
+        .sheet(isPresented: $state.showSetup) { setupSheet }
         .onAppear { updateState() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !state.busy { updateState() }
+        }
+    }
+
+    private var connector: some View {
+        HStack {
+            Image(systemName: "arrow.down").font(.caption2.weight(.medium))
+                .foregroundStyle(.tertiary).frame(width: 38)
+            Spacer()
+        }.accessibilityHidden(true)
+    }
+
+    private func setupRow(_ section: Int, _ title: String, _ value: String,
+                          icon: String, tint: Color, ready: Bool) -> some View {
+        Button { openSetup(section) } label: {
+            HStack(spacing: 14) {
+                Image(systemName: icon).font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white).frame(width: 38, height: 38)
+                    .background(tint, in: RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.callout).foregroundStyle(.secondary)
+                    HStack(spacing: 7) {
+                        Text(value).font(.headline)
+                        if ready { Circle().fill(.green).frame(width: 7, height: 7).accessibilityHidden(true) }
+                    }
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+            }.frame(minHeight: 62).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    private func openSetup(_ section: Int) {
+        state.setupSection = section
+        state.showSetup = true
+    }
+
+    private var hasFeishu: Bool {
+        FileManager.default.fileExists(atPath: installation.app.path)
+    }
+
+    private var setupSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(["飞书版本", "运行环境", "设置"][state.setupSection]).font(.title2.weight(.semibold))
+            if state.setupSection == 0 {
+                Text(hasFeishu ? "当前版本：\(installation.displayVersion)" : "未检测到飞书")
+                Text(state.searchSupported ? "此构建支持快捷搜索。" : "当前构建尚未匹配快捷搜索配方。")
+                    .foregroundStyle(.secondary)
+                if !state.searchSupported {
+                    Link("下载兼容版 8.10.10（Apple 芯片）", destination: Self.compatibleInstaller)
+                }
+            } else if state.setupSection == 1 {
+                Text(state.environment)
+                if state.needsTools {
+                    Button("安装头像适配依赖") { installMissingTools() }
+                }
+            } else {
+                GroupBox("头像") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Picker("头像样式", selection: $preset) {
+                            ForEach(AvatarPreset.allCases) { Text($0.title).tag($0) }
+                        }
+                        Button("应用头像并重启") { applySettings(enableSearch: state.searchEnabled) }
+                            .disabled(!hasFeishu)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                GroupBox("快捷搜索") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if state.searchSupported {
+                            Text(state.searchEnabled ? "快捷搜索已启用" : "当前飞书支持快捷搜索")
+                                .foregroundStyle(.secondary)
+                            Button(state.searchEnabled ? "关闭快捷搜索" : "启用快捷搜索") {
+                                applySettings(enableSearch: !state.searchEnabled, keepAvatar: true)
+                            }.buttonStyle(.borderedProminent)
+                        } else {
+                            Text("当前构建尚未匹配。可下载已验证的 8.10.10 构建。").foregroundStyle(.secondary)
+                            Link("下载兼容版 8.10.10（Apple 芯片）", destination: Self.compatibleInstaller).buttonStyle(.bordered)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Toggle("屏蔽飞书自动安装更新", isOn: Binding(
+                    get: { state.blocked ?? false },
+                    set: { enabled in
+                        runManaged {
+                            try installation.setUpdateBlocked(enabled)
+                            return enabled ? "已停止本机更新程序" : "已恢复本机更新程序"
+                        }
+                    }
+                )).disabled(state.blocked == nil)
+            }
+            if !state.status.isEmpty {
+                Text(state.status).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            Divider()
+            HStack {
+                Button("关闭") { state.showSetup = false }
+                Spacer()
+                Button("重新检测") { updateState() }.buttonStyle(.bordered)
+            }
+        }
+        .padding(24).frame(width: 420).disabled(state.busy)
+    }
+
+    private func applySettings(enableSearch: Bool, keepAvatar: Bool = false) {
+        let selected = keepAvatar ? (AvatarPreset.allCases.first {
+            state.avatarState == "当前样式 · " + $0.title
+        } ?? preset) : preset
+        runManaged {
+            _ = try installation.apply(selected, quickSearch: enableSearch)
+            DispatchQueue.main.async { quickSearch = enableSearch }
+            if enableSearch {
+                guard installation.quickSearchStatus().enabled else {
+                    throw SettingsError("快捷搜索资源回读失败。")
+                }
+                return "设置已应用，快捷搜索资源验证通过"
+            }
+            return "已应用" + selected.title
         }
     }
 
