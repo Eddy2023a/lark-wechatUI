@@ -472,6 +472,8 @@ final class SettingsState: ObservableObject {
     @Published var searchSupported = false
     @Published var searchEnabled = false
     @Published var busy = false
+    @Published var needsTools = false
+    @Published var environment = ""
     @Published var status = ""
     @Published var diagnostic: String?
     @Published var avatarState = "正在检测头像状态…"
@@ -495,6 +497,7 @@ struct SettingsView: View {
                     Text("飞书框架 \(installation.version)")
                         .font(.caption).foregroundStyle(.secondary)
                     Text(state.avatarState).font(.caption).foregroundStyle(.secondary)
+                    Text(state.environment).font(.caption).foregroundStyle(.secondary)
                 }
             }
             GroupBox {
@@ -511,6 +514,21 @@ struct SettingsView: View {
                          ? (state.searchEnabled ? "快捷搜索当前已启用。" : "勾选后，点「应用并重启飞书」生效。")
                          : "当前飞书构建暂不支持快捷搜索，可以继续应用头像样式。")
                         .font(.callout).foregroundStyle(.secondary)
+                    Button("一键启用快捷搜索") {
+                        let selected = preset
+                        runManaged {
+                            _ = try installation.apply(selected, quickSearch: true)
+                            guard installation.quickSearchStatus().enabled else {
+                                throw SettingsError("快捷搜索资源回读失败。")
+                            }
+                            DispatchQueue.main.async { quickSearch = true }
+                            return "已验证快捷搜索资源，正在打开飞书"
+                        }
+                    }
+                    .disabled(!state.searchSupported)
+                    if state.needsTools {
+                        Button("安装缺失的适配依赖") { installMissingTools() }
+                    }
                     Button("应用并重启飞书") {
                         let selected = preset
                         let enableSearch = state.searchSupported && quickSearch
@@ -579,8 +597,59 @@ struct SettingsView: View {
         state.avatarState = installation.inspectAvatarState()
         let status = installation.quickSearchStatus()
         if UserDefaults.standard.object(forKey: "quickSearch") == nil { quickSearch = status.enabled }
+        state.needsTools = false
+        if !FileManager.default.fileExists(atPath: installation.app.path) {
+            state.environment = "未检测到飞书"
+        } else if status.supported {
+            state.environment = "快捷搜索构建匹配，可直接应用"
+        } else {
+            let python = FeishuInstallation.python.inspect()
+            let node = FeishuInstallation.node.inspect()
+            state.needsTools = python.path == nil || node.path == nil
+            state.environment = "快捷搜索构建未匹配。头像适配工具：\(python.detail)；\(node.detail)"
+        }
         state.searchSupported = status.supported
         state.searchEnabled = status.enabled
+    }
+
+    func installMissingTools() {
+        let brew = "/opt/homebrew/bin/brew"
+        guard FileManager.default.isExecutableFile(atPath: brew) else {
+            state.status = "自动安装依赖需要 Homebrew。安装 Homebrew 后可在这里重试。"
+            return
+        }
+        state.busy = true
+        state.status = "正在通过 Homebrew 安装缺失的头像适配依赖…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var packages: [String] = []
+            if FeishuInstallation.python.inspect().path == nil { packages.append("python") }
+            if FeishuInstallation.node.inspect().path == nil { packages.append("node") }
+            let message: String
+            do {
+                if !packages.isEmpty {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: brew)
+                    process.arguments = ["install"] + packages
+                    try process.run()
+                    process.waitUntilExit()
+                    guard process.terminationStatus == 0 else {
+                        throw SettingsError("Homebrew 安装失败，退出码 \(process.terminationStatus)。")
+                    }
+                }
+                guard FeishuInstallation.python.inspect().path != nil,
+                      FeishuInstallation.node.inspect().path != nil else {
+                    throw SettingsError("安装后仍无法检测到所需版本的 Python 或 Node.js。")
+                }
+                message = "头像适配依赖已就绪，可以应用头像设置。"
+            } catch {
+                message = error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                state.status = message
+                updateState()
+                state.busy = false
+            }
+        }
     }
 
     func runManaged(_ operation: @escaping () throws -> String) {
