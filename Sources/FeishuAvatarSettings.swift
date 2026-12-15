@@ -491,7 +491,7 @@ final class SettingsState: ObservableObject {
 }
 
 struct SettingsView: View {
-    private static let compatibleInstaller = URL(string: "https://github.com/Eddy2023a/lark-wechatUI/releases/download/v1.2.7/macOS-arm64-8.10.10.dmg")!
+    private static let compatibleInstaller = URL(string: "https://sf3-cn.feishucdn.com/obj/ee-appcenter/3fd8c7d1/Feishu-darwin_arm64-8.10.10-signed.dmg")!
     let installation = FeishuInstallation()
     @AppStorage("quickSearch") private var quickSearch = false
     @AppStorage("avatarPreset") private var preset: AvatarPreset = .full
