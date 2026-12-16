@@ -491,7 +491,8 @@ final class SettingsState: ObservableObject {
 }
 
 struct SettingsView: View {
-    private static let compatibleInstaller = URL(string: "https://sf3-cn.feishucdn.com/obj/ee-appcenter/3fd8c7d1/Feishu-darwin_arm64-8.10.10-signed.dmg")!
+    private static let officialInstaller = URL(string: "https://sf3-cn.feishucdn.com/obj/ee-appcenter/3fd8c7d1/Feishu-darwin_arm64-8.10.10-signed.dmg")!
+    private static let compatibleInstaller = URL(string: "https://github.com/Eddy2023a/lark-wechatUI/releases/download/v1.2.7/macOS-arm64-8.10.10.dmg")!
     let installation = FeishuInstallation()
     @AppStorage("quickSearch") private var quickSearch = false
     @AppStorage("avatarPreset") private var preset: AvatarPreset = .full
@@ -596,6 +597,14 @@ struct SettingsView: View {
         FileManager.default.fileExists(atPath: installation.app.path)
     }
 
+    private var installerLinks: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Link("下载兼容版 8.10.10（Apple 芯片）", destination: Self.compatibleInstaller)
+                .buttonStyle(.borderedProminent)
+            Link("备用：飞书官方下载", destination: Self.officialInstaller)
+        }
+    }
+
     private var setupSheet: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(["飞书版本", "运行环境", "设置"][state.setupSection]).font(.title2.weight(.semibold))
@@ -604,7 +613,7 @@ struct SettingsView: View {
                 Text(state.searchSupported ? "此构建支持快捷搜索。" : "当前构建尚未匹配快捷搜索配方。")
                     .foregroundStyle(.secondary)
                 if !state.searchSupported {
-                    Link("下载兼容版 8.10.10（Apple 芯片）", destination: Self.compatibleInstaller)
+                    installerLinks
                 }
             } else if state.setupSection == 1 {
                 Text(state.environment)
@@ -631,7 +640,7 @@ struct SettingsView: View {
                             }.buttonStyle(.borderedProminent)
                         } else {
                             Text("当前构建尚未匹配。可下载已验证的 8.10.10 构建。").foregroundStyle(.secondary)
-                            Link("下载兼容版 8.10.10（Apple 芯片）", destination: Self.compatibleInstaller).buttonStyle(.bordered)
+                            installerLinks
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
